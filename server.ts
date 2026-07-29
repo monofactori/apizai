@@ -367,7 +367,7 @@ document.body.appendChild(ta);ta.focus();ta.select();try{document.execCommand('c
     <button class="btn" type="submit">Добавить</button>
   </form>
   <button class="btn ghost" data-on:click="@get('/check')">↻ Обновить всё</button>
-  <div class="sub">${s.keys.length} ключ. · localhost:${PORT}</div>
+  <div class="sub">${s.keys.length} ключ. · ${process.env.HOST ?? "localhost"}:${PORT}</div>
 </header>
 <main class="main">${overviewHtml(s)}</main>
 </body></html>`;
@@ -457,7 +457,7 @@ if (SELF_CHECK) {
 let state = await loadState();
 
 Bun.serve({
-  hostname: "127.0.0.1", // ponytail: localhost-only, не торчит в LAN
+  hostname: process.env.HOST ?? "127.0.0.1", // ponytail: дефолт localhost (для публичного репо). HOST=0.0.0.0 → доступ по LAN
   port: PORT,
   async fetch(req) {
     const url = new URL(req.url);
