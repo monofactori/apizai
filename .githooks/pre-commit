@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# pre-commit: не дать случайно закоммитить живые ключи z.ai.
+# Активация один раз после клона:  git config core.hooksPath .githooks
+set -euo pipefail
+
+# 1. state.json (там лежат ключи) никогда не должен покидать локальную машину.
+if git diff --cached --name-only --diff-filter=A | grep -qx 'state.json'; then
+  echo "pre-commit: ОТКАЗАНО — state.json в индексе. Там живые ключи." >&2
+  echo "  Если уже отслеживался: git rm --cached state.json && commit" >&2
+  exit 1
+fi
+
+# 2. Паттерн ключа z.ai (32 hex + '.' + 16 alnum) прямо в staged-дифе.
+if git diff --cached -U0 | grep -nE '[0-9a-f]{32}\.[A-Za-z0-9]{16}' >&2; then
+  echo "pre-commit: ОТКАЗАНО — в дифе виден ключ формата z.ai (32hex.16)." >&2
+  exit 1
+fi

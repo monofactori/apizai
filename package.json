@@ -1,0 +1,9 @@
+{
+  "dependencies": {
+    "@starfederation/datastar-sdk": "^1.0.0"
+  },
+  "scripts": {
+    "start": "bun server.ts",
+    "check": "bun server.ts --self-check"
+  }
+}
