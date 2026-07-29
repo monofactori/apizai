@@ -5,7 +5,6 @@
  *   bun server.ts --self-check — встроенные проверки
  */
 import { ServerSentEventGenerator } from "@starfederation/datastar-sdk/web";
-import os from "node:os";
 import { readFile, writeFile } from "node:fs/promises";
 
 const PORT = Number(process.env.PORT ?? 3001);
@@ -368,7 +367,7 @@ document.body.appendChild(ta);ta.focus();ta.select();try{document.execCommand('c
     <button class="btn" type="submit">Добавить</button>
   </form>
   <button class="btn ghost" data-on:click="@get('/check')">↻ Обновить всё</button>
-  <div class="sub">${s.keys.length} ключ. · ${lanIp()}:${PORT}</div>
+  <div class="sub">${s.keys.length} ключ. · localhost:${PORT}</div>
 </header>
 <main class="main">${overviewHtml(s)}</main>
 </body></html>`;
@@ -388,13 +387,6 @@ async function loadState(): Promise<State> {
   return emptyState();
 }
 const saveState = (s: State): Promise<void> => writeFile(STATE_FILE, JSON.stringify(s, null, 2), "utf8");
-
-const lanIp = (): string => {
-  for (const list of Object.values(os.networkInterfaces())) {
-    for (const ni of list ?? []) if (ni.family === "IPv4" && !ni.internal) return ni.address;
-  }
-  return "localhost";
-};
 
 // --- действия -----------------------------------------------------------------
 
@@ -465,7 +457,7 @@ if (SELF_CHECK) {
 let state = await loadState();
 
 Bun.serve({
-  hostname: "0.0.0.0",
+  hostname: "127.0.0.1", // ponytail: localhost-only, не торчит в LAN
   port: PORT,
   async fetch(req) {
     const url = new URL(req.url);
@@ -517,7 +509,7 @@ Bun.serve({
   },
 });
 
-console.log(`z.ai quota dashboard → http://localhost:${PORT}  (LAN: http://${lanIp()}:${PORT})`);
+console.log(`z.ai quota dashboard → http://localhost:${PORT}`);
 
 // --- дымовой тест: поднимаемся на переднем плане, бьём свои роуты, выходим --------
 const SMOKE = process.argv.includes("--smoke");
