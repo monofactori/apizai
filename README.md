@@ -106,7 +106,8 @@ git config core.hooksPath .githooks
 - **Bun** — рантайм и HTTP-сервер (`Bun.serve`).
 - **[@starfederation/datastar-sdk](https://github.com/starfederation/datastar)** — SSE-сигналы
   и патчинг DOM без сборки фронтенда.
-- **z.ai** — эндпоинт `https://api.z.ai/api/monitor/usage/quota/limit`.
+- **z.ai / bigmodel** — квота: `api.z.ai` и `open.bigmodel.cn` — `POST /api/monitor/usage/quota/limit`
+  (ключ региона не работает на чужом хосте → при ошибке автоматически пробуется второй хост).
 
 ## Лицензия
 

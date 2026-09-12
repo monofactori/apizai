@@ -9,7 +9,11 @@ import { readFile, writeFile } from "node:fs/promises";
 
 const PORT = Number(process.env.PORT ?? 3001);
 const STATE_FILE = new URL("./state.json", import.meta.url);
-const QUOTA_URL = "https://api.z.ai/api/monitor/usage/quota/limit";
+// Quota-endpoint один и тот же на обоих регионах, но ключ региона не работает
+// на чужом хосте («当前用户不存在» — user does not exist) → пробуем оба хоста.
+// ponytail:_regions api.z.ai (глобал) → open.bigmodel.cn (CN); coding-ключи используют тот же monitor.
+const QUOTA_HOSTS = ["https://api.z.ai", "https://open.bigmodel.cn"];
+const QUOTA_PATH = "/api/monitor/usage/quota/limit";
 
 // --- типы ---------------------------------------------------------------------
 
@@ -46,8 +50,21 @@ export function bodyFailed(body: unknown): boolean {
   return false;
 }
 
+const userNotFound = (b: unknown): boolean =>
+  typeof (b as Record<string, unknown> | null)?.msg === "string" &&
+  ((b as Record<string, unknown>).msg as string).includes("用户不存在");
+
 export async function fetchQuota(key: string): Promise<QuotaResult> {
-  const res = await fetch(QUOTA_URL, {
+  const first = await fetchQuotaOnce(key, QUOTA_HOSTS[0]);
+  if (first.ok) return first;
+  const second = await fetchQuotaOnce(key, QUOTA_HOSTS[1]);
+  if (second.ok) return second;
+  // оба региона не приняли: показываем осмысленную ошибку, а не «юзера нет на чужом хосте»
+  return userNotFound(second.body) ? first : second;
+}
+
+async function fetchQuotaOnce(key: string, host: string): Promise<QuotaResult> {
+  const res = await fetch(host + QUOTA_PATH, {
     headers: { Authorization: key, "Accept-Language": "en-US,en", "Content-Type": "application/json" },
   });
   const text = await res.text();
@@ -174,14 +191,34 @@ export function colorByPct(pct: number): string {
 }
 
 
+// monitor квот — фича только coding plan; для pay-as-you-go ключей квот-API нет вообще.
+// Переводим известные ошибки z.ai в человеческий вид.
+export const friendlyMsg = (m: string): string =>
+  m.includes("coding plan")
+    ? "Нет coding plan — обычный (pay-as-you-go) ключ, квоты-эндпоинт к нему неприменим"
+    : m.includes("Authentication Failed")
+      ? "Ключ не аутентифицируется (невалиден/отозван)"
+      : m;
+
 export function statusLabel(r: QuotaResult | undefined): string {
   if (!r) return "—";
   if (!r.ok) {
     const b = (r.body && typeof r.body === "object" ? r.body : {}) as Record<string, unknown>;
+    if (typeof b.msg === "string" && b.msg.includes("coding plan")) return "no plan";
+    if (typeof b.msg === "string" && b.msg.includes("Authentication Failed")) return "auth";
     return typeof b.code === "number" ? String(b.code) : `HTTP ${r.status}`;
   }
   return "OK";
 }
+
+// «мёртвый» ключ = не проходит аутентификацию. «no plan» — живой pay-as-you-go, НЕ удаляем.
+export const isDead = (r: QuotaResult): boolean => {
+  if (r.ok) return false;
+  const b = (r.body && typeof r.body === "object" ? r.body : {}) as Record<string, unknown>;
+  const msg = typeof b.msg === "string" ? b.msg : "";
+  const code = typeof b.code === "number" ? b.code : r.status;
+  return msg.includes("Authentication Failed") || code === 401 || code === 403;
+};
 
 const ago = (ts: number): string => {
   const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
@@ -236,7 +273,7 @@ function modelsBlock(models: ModelUse[]): string {
 
 function errBody(r: QuotaResult): string {
   const b = (r.body && typeof r.body === "object" ? r.body : {}) as Record<string, unknown>;
-  const msg = typeof b.msg === "string" && b.msg ? b.msg : typeof b.code === "number" ? `Код ${b.code}` : `HTTP ${r.status}`;
+  const msg = typeof b.msg === "string" && b.msg ? friendlyMsg(b.msg) : typeof b.code === "number" ? `Код ${b.code}` : `HTTP ${r.status}`;
   return `<div class="errcard"><div class="errmsg">${esc(msg)}</div></div>`;
 }
 
@@ -367,6 +404,7 @@ document.body.appendChild(ta);ta.focus();ta.select();try{document.execCommand('c
     <button class="btn" type="submit">Добавить</button>
   </form>
   <button class="btn ghost" data-on:click="@get('/check')">↻ Обновить всё</button>
+  <button class="btn ghost" data-on:click="@get('/purge')" title="Перепроверить все и удалить ключи, не проходящие аутентификацию">✕ Невалидные</button>
   <div class="sub">${s.keys.length} ключ. · ${process.env.HOST ?? "localhost"}:${PORT}</div>
 </header>
 <main class="main">${overviewHtml(s)}</main>
@@ -406,6 +444,7 @@ if (SELF_CHECK) {
   if (parseKeys(" a \n\nb ").join(",") !== "a,b") throw new Error("parseKeys");
   if (mask("abcdefghij1234567890") !== "abcdef…7890") throw new Error("mask");
   if (unb64url(b64url("x.y.z JWT/тест")) !== "x.y.z JWT/тест") throw new Error("b64url roundtrip");
+  if (userNotFound({ msg: "当前用户不存在" }) !== true || userNotFound({ msg: "bad key" }) !== false) throw new Error("userNotFound");
   if (bodyFailed({ success: false }) !== true) throw new Error("bodyFailed success");
   if (bodyFailed({ code: 401 }) !== true) throw new Error("bodyFailed code");
   if (bodyFailed({ code: 0, success: true }) !== false) throw new Error("bodyFailed false-pos");
@@ -440,6 +479,12 @@ if (SELF_CHECK) {
   if (!limitRowHtml(dec.cards[2]).includes('width:0%') || !limitRowHtml(dec.cards[2]).includes('>0%<')) throw new Error("limitRowHtml empty");
   if (statusLabel(undefined) !== "—") throw new Error("statusLabel none");
   if (statusLabel({ ok: false, status: 200, body: { code: 401 } } as QuotaResult) !== "401") throw new Error("statusLabel err");
+  if (statusLabel({ ok: false, status: 200, body: { msg: "当前用户不存在coding plan" } } as QuotaResult) !== "no plan") throw new Error("statusLabel payg");
+  if (!friendlyMsg("当前用户不存在coding plan").includes("pay-as-you-go")) throw new Error("friendlyMsg payg");
+  if (!isDead({ ok: false, status: 200, body: { msg: "Authentication Failed" } } as QuotaResult)) throw new Error("isDead auth");
+  if (isDead({ ok: false, status: 200, body: { msg: "当前用户不存在coding plan" } } as QuotaResult)) throw new Error("isDead payg-alive");
+  if (isDead({ ok: true, status: 200, body: {} } as QuotaResult)) throw new Error("isDead ok");
+  if (!isDead({ ok: false, status: 401, body: "raw" } as QuotaResult)) throw new Error("isDead 401");
   // рендер не падает и эскейпит
   if (!limitRowHtml(c0).includes('class="lrow"')) throw new Error("limitRow render");
   const s = emptyState();
@@ -488,6 +533,23 @@ Bun.serve({
       return ServerSentEventGenerator.stream(async (stream) => {
         state.keys = state.keys.filter((k) => k !== key);
         delete state.results[key];
+        await saveState(state);
+        stream.patchElements(overviewHtml(state));
+      });
+    }
+
+    // перепроверить всё и удалить мёртвые ключи разом
+    if (url.pathname === "/purge" && req.method === "GET") {
+      return ServerSentEventGenerator.stream(async (stream) => {
+        stream.patchElements(overviewHtml(state, "*"));
+        await refreshKeys(state);
+        state.keys = state.keys.filter((k) => {
+          if (isDead(state.results[k])) {
+            delete state.results[k];
+            return false;
+          }
+          return true;
+        });
         await saveState(state);
         stream.patchElements(overviewHtml(state));
       });
