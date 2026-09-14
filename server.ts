@@ -29,6 +29,18 @@ export const parseKeys = (text: unknown): string[] =>
     ? text.split(/\r?\n/).map((k) => k.trim()).filter(Boolean)
     : [];
 
+// Массовый импорт: строка TSV «ключ<TAB>провайдер<TAB>план<TAB>статус<TAB>путь» (или просто ключ).
+// Берём первый токен до таба/пробела и оставляем только ключеобразные (id.secret из алнум-символов).
+export const parseBulkKeys = (text: unknown): string[] => {
+  if (typeof text !== "string") return [];
+  const out: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const first = line.trim().split(/[\t ]+/)[0] ?? "";
+    if (/^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/.test(first)) out.push(first);
+  }
+  return [...new Set(out)];
+};
+
 export const mask = (key: string): string =>
   key.length > 12 ? `${key.slice(0, 6)}…${key.slice(-4)}` : key;
 
@@ -66,6 +78,8 @@ export async function fetchQuota(key: string): Promise<QuotaResult> {
 async function fetchQuotaOnce(key: string, host: string): Promise<QuotaResult> {
   const res = await fetch(host + QUOTA_PATH, {
     headers: { Authorization: key, "Accept-Language": "en-US,en", "Content-Type": "application/json" },
+    // зависший upstream больше не вешает /check навсегда — потолок 10с на хост
+    signal: AbortSignal.timeout(10_000),
   });
   const text = await res.text();
   let body: unknown = text;
@@ -284,15 +298,45 @@ function limitsBody(dec: { cards: LimitCard[] }): string {
   return `${rows}${models}`;
 }
 
-export function overviewHtml(s: State, busyKey?: string): string {
+// порядок карточек: живые с подпиской (OK) → непроверенные/без плана → мёртвые
+const rank = (r: QuotaResult | undefined): number => (r ? (r.ok ? 0 : isDead(r) ? 2 : 1) : 1);
+
+// категория для фильтра: уровень плана у живых, noplan у pay-as-you-go, dead у мёртвых
+export function keyCategory(s: State, k: string): string {
+  const r = s.results[k];
+  if (!r) return "unknown";
+  if (r.ok) return (decodeLimits(r.body).level || "plan").toLowerCase();
+  const b = (r.body && typeof r.body === "object" ? r.body : {}) as Record<string, unknown>;
+  if (typeof b.msg === "string" && b.msg.includes("coding plan")) return "noplan";
+  if (isDead(r)) return "dead";
+  return "other";
+}
+
+// нижняя панель-фильтр: Все / Max / Pro / Lite / Нет подписки — с количеством ключей
+export function filterBarHtml(s: State): string {
+  const cats = s.keys.map((k) => keyCategory(s, k));
+  const n = (c: string) => cats.filter((x) => x === c).length;
+  const btn = (f: string, label: string, count: number) =>
+    `<button class="fbtn" data-on:click="$filter='${f}'" data-class:active="$filter==='${f}'">${label}<span>${count}</span></button>`;
+  return `<div class="fbar" id="filterbar">${btn("", "Все", s.keys.length)}${btn("max", "Max", n("max"))}${btn("pro", "Pro", n("pro"))}${btn("lite", "Lite", n("lite"))}${btn("noplan", "Нет подписки", n("noplan"))}</div>`;
+}
+
+export function overviewHtml(s: State, busy?: string | string[]): string {
+  const isBusyKey = (k: string) =>
+    busy === "*" || (Array.isArray(busy) ? busy.includes(k) : busy === k);
   if (!s.keys.length) {
     return `<div id="overview"><div class="empty">Ключей пока нет.<br>Добавь первый ↑</div></div>`;
   }
-  const sections = s.keys
+  const sections = [...s.keys]
+    .sort((a, b) => rank(s.results[a]) - rank(s.results[b]))
     .map((k) => {
+      const cat = keyCategory(s, k);
+      const show = ["dead", "unknown", "other", "plan"].includes(cat)
+        ? "$filter===''"
+        : `$filter===''||$filter==='${cat}'`;
       const r = s.results[k];
       const cls = !r ? "none" : r.ok ? "ok" : "err";
-      const isBusy = busyKey === "*" || busyKey === k;
+      const isBusy = isBusyKey(k);
       const head = isBusy ? "…" : r ? statusLabel(r) : "—";
       const when = r && !isBusy ? `<span class="when">${ago(r.checkedAt)}</span>` : "";
       const t = b64url(k);
@@ -305,7 +349,7 @@ export function overviewHtml(s: State, busyKey?: string): string {
           : !dec || !dec.cards.length
             ? `<div class="empty small">Нет лимитов.</div>`
             : limitsBody(dec);
-      return `<section class="ksec">
+      return `<section class="ksec" data-show="${show}">
         <div class="ksec-head">
           <span class="dot ${cls}">${DOT[cls]}</span>
           <span class="ksec-mask">${esc(mask(k))}</span>
@@ -323,6 +367,10 @@ export function overviewHtml(s: State, busyKey?: string): string {
     })
     .join("");
   return `<div id="overview">${sections}</div>`;
+}
+
+export function subHtml(s: State): string {
+  return `<div class="sub" id="sub">${s.keys.length} ключ. · ${process.env.HOST ?? "localhost"}:${PORT}</div>`;
 }
 
 function pageHtml(s: State): string {
@@ -350,6 +398,11 @@ header{display:flex;align-items:center;gap:12px;padding:11px 18px;border-bottom:
 .btn:hover{background:#e7e7e7}
 .btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--hl2)}
 .btn.ghost:hover{background:var(--card2);border-color:var(--mute)}
+.dwrap{position:relative}
+.dback{position:fixed;inset:0;z-index:8}
+.dmenu{position:absolute;top:calc(100% + 6px);left:0;z-index:9;background:var(--card);border:1px solid var(--hl2);border-radius:8px;padding:4px;display:flex;flex-direction:column;min-width:200px}
+.ditem{background:transparent;border:0;border-radius:6px;padding:8px 10px;text-align:left;font-size:12px;color:var(--body);white-space:nowrap}
+.ditem:hover{background:var(--card2);color:var(--ink)}
 .main{padding:16px 18px;overflow:auto;min-height:calc(100vh - 49px)}
 .dot{font-size:9px;line-height:1}
 .dot.ok{color:var(--green)}.dot.err{color:var(--err)}.dot.none{color:var(--none)}
@@ -387,9 +440,22 @@ header{display:flex;align-items:center;gap:12px;padding:11px 18px;border-bottom:
 .mval{font-family:'Geist Mono',monospace;font-size:10px;color:var(--ink);text-align:right}
 .errcard{padding:14px;text-align:center}
 .errmsg{color:var(--mute);font-family:'Geist Mono',monospace;font-size:11px}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;z-index:10;padding:16px}
+.modal .mcard{background:var(--card);border:1px solid var(--hl2);border-radius:12px;padding:16px;width:min(560px,100%)}
+.mcard h3{margin:0 0 10px;font-size:13px;color:var(--ink);font-weight:600}
+.mcard p{margin:0 0 10px;font-size:11px;color:var(--mute)}
+.mcard textarea{width:100%;height:170px;background:var(--card2);border:1px solid var(--hl2);color:var(--ink);border-radius:8px;padding:10px;font-family:'Geist Mono',monospace;font-size:11px;outline:none;resize:vertical}
+.mcard textarea:focus{border-color:var(--mute)}
+.macts{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
+.top{position:sticky;top:0;z-index:6;background:var(--canvas)}
+.fbar{display:flex;gap:8px;align-items:center;padding:10px 18px;border-top:1px solid var(--hl);border-bottom:1px solid var(--hl);background:var(--canvas);flex-wrap:wrap}
+.fbtn{background:var(--card2);border:1px solid var(--hl2);border-radius:999px;padding:5px 12px;color:var(--body);font-size:11px;font-family:'Geist Mono',monospace}
+.fbtn:hover{border-color:var(--mute);color:var(--ink)}
+.fbtn.active{background:var(--ink);color:#0a0a0a;border-color:var(--ink)}
+.fbtn span{opacity:.65;margin-left:6px}
 @media(max-width:640px){.add input{width:100%}.brand{margin-right:0}.sub{width:100%}}
 </style></head>
-<body data-signals='{"input":""}'>
+<body data-signals='{"input":"","bulk":"","modal":false,"filter":"","menu":false}'>
 <script>// копирование ключа: base64url → ключ (UTF-8-safe).
 // Fallback на execCommand: navigator.clipboard недоступен на http://LAN (insecure context).
 function zcp(t){var b=t.replace(/-/g,'+').replace(/_/g,'/'),p=b.length%4?'='.repeat(4-b.length%4):'';
@@ -397,17 +463,38 @@ var k=decodeURIComponent(atob(b+p).split('').map(function(c){return '%'+('00'+c.
 if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(k);return}
 var ta=document.createElement('textarea');ta.value=k;ta.style.position='fixed';ta.style.top='-9999px';
 document.body.appendChild(ta);ta.focus();ta.select();try{document.execCommand('copy')}catch(e){}document.body.removeChild(ta);}</script>
-<header>
+<div class="top"><header>
   <div class="brand">z.ai <span class="a">quota</span></div>
   <form class="add" data-on:submit="@post('/add')">
     <input class="mono" data-bind="input" placeholder="ключ и Enter" autocomplete="off">
     <button class="btn" type="submit">Добавить</button>
   </form>
-  <button class="btn ghost" data-on:click="@get('/check')">↻ Обновить всё</button>
+  <div class="dwrap">
+    <button class="btn ghost" data-on:click="$menu=!$menu">↻ Обновить ▾</button>
+    <div class="dback" data-show="$menu" data-on:click="$menu=false"></div>
+    <div class="dmenu" data-show="$menu">
+      <button class="ditem" data-on:click="$menu=false; @get('/check?scope=plan')">Обновить подписки</button>
+      <button class="ditem" data-on:click="$menu=false; @get('/check?scope=noplan')">Обновить без подписок</button>
+      <button class="ditem" data-on:click="$menu=false; @get('/check')">Обновить все</button>
+    </div>
+  </div>
   <button class="btn ghost" data-on:click="@get('/purge')" title="Перепроверить все и удалить ключи, не проходящие аутентификацию">✕ Невалидные</button>
-  <div class="sub">${s.keys.length} ключ. · ${process.env.HOST ?? "localhost"}:${PORT}</div>
+  <button class="btn ghost" data-on:click="$modal=true" title="Вставить базу ключей (TSV/строки) — извлечутся только ключи">⇪ Залить базу</button>
+  ${subHtml(s)}
 </header>
+${filterBarHtml(s)}</div>
 <main class="main">${overviewHtml(s)}</main>
+<div class="modal" data-show="$modal">
+  <div class="mcard">
+    <h3>Залить базу ключей</h3>
+    <p>Вставь строки целиком — извлекутся только ключи (первая колонка до таба), дубликаты и мусор отбрасываются.</p>
+    <textarea class="mono" data-bind="bulk" placeholder="ключ⇥z.ai⇥GLM52⇥no_balance⇥путь/файла.py…" spellcheck="false"></textarea>
+    <div class="macts">
+      <button class="btn ghost" data-on:click="$modal=false">Отмена</button>
+      <button class="btn" data-on:click="@post('/bulk')">Залить</button>
+    </div>
+  </div>
+</div>
 </body></html>`;
 }
 
@@ -428,13 +515,21 @@ const saveState = (s: State): Promise<void> => writeFile(STATE_FILE, JSON.string
 
 // --- действия -----------------------------------------------------------------
 
-async function refreshKeys(s: State, only?: string): Promise<void> {
-  const targets = only ? [only] : s.keys;
-  const settled = await Promise.allSettled(targets.map((k) => fetchQuota(k)));
-  targets.forEach((k, i) => {
-    const r = settled[i];
-    s.results[k] = r.status === "fulfilled" ? r.value : { ok: false, status: 0, body: { error: String(r.reason) }, checkedAt: Date.now() };
-  });
+// пачками по CONC, а не 461×2 запросов разом (z.ai от такого тупит/режет).
+// onBatch пишется в SSE после каждой пачки — соединение не умирает по idleTimeout.
+// ponytail: CONC=50 — компромисс; уменьшить, если z.ai начнёт отдавать 429.
+const CONC = 50;
+
+async function refreshKeys(s: State, targets: string[] = s.keys, onBatch?: () => void): Promise<void> {
+  for (let i = 0; i < targets.length; i += CONC) {
+    const batch = targets.slice(i, i + CONC);
+    const settled = await Promise.allSettled(batch.map((k) => fetchQuota(k)));
+    batch.forEach((k, j) => {
+      const r = settled[j];
+      s.results[k] = r.status === "fulfilled" ? r.value : { ok: false, status: 0, body: { error: String(r.reason) }, checkedAt: Date.now() };
+    });
+    onBatch?.();
+  }
 }
 
 // --- самопроверка -------------------------------------------------------------
@@ -442,6 +537,17 @@ async function refreshKeys(s: State, only?: string): Promise<void> {
 const SELF_CHECK = process.argv.includes("--self-check");
 if (SELF_CHECK) {
   if (parseKeys(" a \n\nb ").join(",") !== "a,b") throw new Error("parseKeys");
+  // тест-данные не из hex — чтобы не матчить pre-commit паттерн живых ключей
+  const pb = parseBulkKeys(
+    "zzzz1111zzzz1111zzzz1111zzzz1111.Qwertyuiop1234\tz.ai\tGLM52\tno_balance\twatchpoints/x.py\n" +
+    "zzzz1111zzzz1111zzzz1111zzzz1111.Qwertyuiop1234\tz.ai\tdup\n" +
+    "notakey\n" +
+    "m4an5you6/VDR-Bench/eval/gemini.py\n" +
+    "yyyy2222yyyy2222yyyy2222yyyy2222.Asdfghjkl5678 z.ai GLM52 no_balance x.py\n" +
+    ""
+  );
+  if (pb.length !== 2 || pb[0] !== "zzzz1111zzzz1111zzzz1111zzzz1111.Qwertyuiop1234" || pb[1] !== "yyyy2222yyyy2222yyyy2222yyyy2222.Asdfghjkl5678") throw new Error("parseBulkKeys");
+  if (parseBulkKeys(42).length !== 0) throw new Error("parseBulkKeys non-string");
   if (mask("abcdefghij1234567890") !== "abcdef…7890") throw new Error("mask");
   if (unb64url(b64url("x.y.z JWT/тест")) !== "x.y.z JWT/тест") throw new Error("b64url roundtrip");
   if (userNotFound({ msg: "当前用户不存在" }) !== true || userNotFound({ msg: "bad key" }) !== false) throw new Error("userNotFound");
@@ -493,8 +599,39 @@ if (SELF_CHECK) {
   if (!ov.includes('id="overview"')) throw new Error("overview id");
   if (!ov.includes("k&quot;x&lt;")) throw new Error("overview escape");
   if (!ov.includes("@get('/remove?key=")) throw new Error("overview remove tok");
+  // сортировка: OK-ключ выше мёртвого при добавлении мёртвого первым
+  const s2 = emptyState();
+  s2.keys = ["dead1.aaaaaaaaaaaaaaaa", "live2.bbbbbbbbbbbbbbbb", "fresh3.cccccccccccccccc"];
+  s2.results["dead1.aaaaaaaaaaaaaaaa"] = { ok: false, status: 200, body: { msg: "Authentication Failed" }, checkedAt: Date.now() };
+  s2.results["live2.bbbbbbbbbbbbbbbb"] = { ok: true, status: 200, body: {}, checkedAt: Date.now() };
+  const ov2 = overviewHtml(s2);
+  if (!(ov2.indexOf("live2") < ov2.indexOf("dead1") && ov2.indexOf("dead1") > ov2.indexOf("fresh3"))) throw new Error("overview sort");
+  // busy-подсветка: одиночный ключ и список ключей
+  const ovB = overviewHtml(s2, "live2.bbbbbbbbbbbbbbbb");
+  if (!ovB.includes('kbadge ok">…') || ovB.includes('kbadge err">…')) throw new Error("overview busy single");
+  const ovB2 = overviewHtml(s2, ["dead1.aaaaaaaaaaaaaaaa", "fresh3.cccccccccccccccc"]);
+  if (!ovB2.includes('kbadge err">…') || !ovB2.includes('kbadge none">…') || ovB2.includes('kbadge ok">…')) throw new Error("overview busy list");
+  if (!subHtml(s2).includes("3 ключ.")) throw new Error("subHtml");
+  // категории и панель фильтров
+  const st = emptyState();
+  st.keys = ["kkkk1111kkkk1111kkkk1111kkkk1111.Qwertyuiop1234", "hhhh2222hhhh2222hhhh2222hhhh2222.Zxcvbnm34567", "jjjj3333jjjj3333jjjj3333jjjj3333.Poiuytrewq99"];
+  st.results[st.keys[0]] = { ok: true, status: 200, body: { data: { level: "max", limits: [] } }, checkedAt: Date.now() };
+  st.results[st.keys[1]] = { ok: false, status: 200, body: { msg: "当前用户不存在coding plan" }, checkedAt: Date.now() };
+  st.results[st.keys[2]] = { ok: false, status: 200, body: { msg: "Authentication Failed" }, checkedAt: Date.now() };
+  if (keyCategory(st, st.keys[0]) !== "max" || keyCategory(st, st.keys[1]) !== "noplan" || keyCategory(st, st.keys[2]) !== "dead") throw new Error("keyCategory");
+  const fb = filterBarHtml(st);
+  if (!fb.includes("Все<span>3</span>") || !fb.includes("Max<span>1</span>") || !fb.includes("Нет подписки<span>1</span>")) throw new Error("filterBarHtml");
+  const ov3 = overviewHtml(st);
+  if (!ov3.includes(`data-show="$filter===''||$filter==='max'"`) || !ov3.includes(`data-show="$filter===''||$filter==='noplan'"`)) throw new Error("overview data-show");
   console.log("self-check OK");
   process.exit(0);
+}
+
+// одним вызов: счётчик + панель фильтров + список карточек
+function patchAll(stream: ServerSentEventGenerator, s: State): void {
+  stream.patchElements(subHtml(s));
+  stream.patchElements(filterBarHtml(s));
+  stream.patchElements(overviewHtml(s));
 }
 
 // --- сервер -------------------------------------------------------------------
@@ -504,6 +641,8 @@ let state = await loadState();
 Bun.serve({
   hostname: process.env.HOST ?? "127.0.0.1", // ponytail: дефолт localhost (для публичного репо). HOST=0.0.0.0 → доступ по LAN
   port: PORT,
+  // дефолтные 10с рвут SSE посреди долгого /check (UI вечно на «…») — держим максимум
+  idleTimeout: 255,
   async fetch(req) {
     const url = new URL(req.url);
 
@@ -519,11 +658,28 @@ Bun.serve({
         if (key) {
           if (!state.keys.includes(key)) state.keys.push(key);
           stream.patchElements(overviewHtml(state, key));
-          await refreshKeys(state, key);
+          await refreshKeys(state, [key]);
           await saveState(state);
-          stream.patchElements(overviewHtml(state));
+          patchAll(stream, state);
         }
         stream.patchSignals(JSON.stringify({ input: "" }));
+      });
+    }
+
+    // массовый импорт: из вставки извлечь только ключи и проверить новые
+    if (url.pathname === "/bulk" && req.method === "POST") {
+      const reader = await ServerSentEventGenerator.readSignals(req);
+      const text = reader.success ? String(reader.signals.bulk ?? "") : "";
+      return ServerSentEventGenerator.stream(async (stream) => {
+        const fresh = parseBulkKeys(text).filter((k) => !state.keys.includes(k));
+        if (fresh.length) {
+          state.keys.push(...fresh);
+          stream.patchElements(overviewHtml(state, fresh));
+          await refreshKeys(state, fresh, () => stream.patchSignals("{}"));
+          await saveState(state);
+        }
+        stream.patchSignals(JSON.stringify({ bulk: "", modal: false }));
+        patchAll(stream, state);
       });
     }
 
@@ -534,7 +690,7 @@ Bun.serve({
         state.keys = state.keys.filter((k) => k !== key);
         delete state.results[key];
         await saveState(state);
-        stream.patchElements(overviewHtml(state));
+        patchAll(stream, state);
       });
     }
 
@@ -542,7 +698,7 @@ Bun.serve({
     if (url.pathname === "/purge" && req.method === "GET") {
       return ServerSentEventGenerator.stream(async (stream) => {
         stream.patchElements(overviewHtml(state, "*"));
-        await refreshKeys(state);
+        await refreshKeys(state, state.keys, () => stream.patchSignals("{}"));
         state.keys = state.keys.filter((k) => {
           if (isDead(state.results[k])) {
             delete state.results[k];
@@ -551,19 +707,27 @@ Bun.serve({
           return true;
         });
         await saveState(state);
-        stream.patchElements(overviewHtml(state));
+        patchAll(stream, state);
       });
     }
 
-    // обновить все (или ?key= один)
+    // обновить: ?key= один ключ; ?scope=plan — только живые подписки; scope=noplan — только без плана; без всего — все
     if (url.pathname === "/check" && req.method === "GET") {
       const only = url.searchParams.get("key");
       const onlyKey = only ? unb64url(only) : undefined;
+      const scope = url.searchParams.get("scope");
+      const targets = onlyKey
+        ? [onlyKey]
+        : scope === "plan"
+          ? state.keys.filter((k) => state.results[k]?.ok)
+          : scope === "noplan"
+            ? state.keys.filter((k) => keyCategory(state, k) === "noplan")
+            : state.keys;
       return ServerSentEventGenerator.stream(async (stream) => {
-        stream.patchElements(overviewHtml(state, onlyKey ?? "*"));
-        await refreshKeys(state, onlyKey);
+        stream.patchElements(overviewHtml(state, targets));
+        await refreshKeys(state, targets, () => stream.patchSignals("{}"));
         await saveState(state);
-        stream.patchElements(overviewHtml(state));
+        patchAll(stream, state);
       });
     }
 
